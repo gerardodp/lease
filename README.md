@@ -229,7 +229,7 @@ mostrarla.
 ### Variables de entorno
 
 `LEASE_DB` (default `~/.local/state/lease/lease.db`), `LEASE_HOLDER`, `LEASE_PID`
-(`0` = solo TTL), `LEASE_LABEL`, `LEASE_TTL` (default `15m`),
+(`0` = solo TTL; ver "PID dueño"), `LEASE_LABEL`, `LEASE_TTL` (default `15m`),
 `LEASE_AGENT_PROCS` (default `claude`), `LEASE_BUSY_TIMEOUT_MS` (15000),
 `LEASE_NOTIFY` (`0` = sin aviso de Orca al quitar un lease), `LEASE_ORCA_BIN`.
 
@@ -284,16 +284,31 @@ de un lease se decide así:
 3. El ancestro más cercano cuyo comando sea `claude` (`LEASE_AGENT_PROCS` para añadir otros agentes), con un solo `ps -A`.
 4. `$PPID` (shell interactivo, script…).
 
-Junto al PID se guarda su hora de arranque (`ps -o lstart`): si el PID se reutiliza
-con otro proceso, el lease cuenta como muerto.
+Junto al PID se guarda su hora de arranque (`ps -o lstart`, en locale C y con los
+espacios normalizados): si el PID se reutiliza con otro proceso, el lease cuenta
+como muerto. Normalizar importa: `lstart` rellena los días 1-9 con un espacio de
+más (`Tue Dec  1 …`), y hasta la versión que lo arregló la hora guardada y la
+leída no coincidían esos días, así que todos los leases salían `dead` y se los
+quitaban unos a otros. Las filas viejas también se normalizan al comparar.
+
+**`LEASE_PID=0` como salida de emergencia.** Si la detección del proceso dueño
+falla (leases que salen `dead` con el agente vivo, `lease whoami` muestra un PID
+que no es el tuyo), `LEASE_PID=0` desactiva el chequeo de PID. En ese modo solo
+te protege el TTL: el hook lo renueva en cada tool call, pero si el agente muere
+el slot no se libera hasta que caduque, y si estás más de un TTL sin tool calls
+cualquiera que lo necesite se lo lleva. Úsalo como parche y avisa del fallo.
 
 Un lease está **muerto** si su PID ya no existe, y **caducado** si
 `expires_at <= now`. Un acquire recoge siempre los muertos; los caducados solo
 bajo contención: si quien adquiere no tiene ya un lease y no queda ningún slot
 libre, recoge **uno**, el renovado hace más tiempo. Con un slot libre no se
 toca a nadie. Recoger un lease es un **steal**: el log registra `expire` (holder
-anterior, motivo `ttl|pid`) y `steal` (nuevo holder, "from <anterior>"), y se
-encola un aviso `lost` para el holder anterior.
+anterior, motivo `ttl|pid` con las pruebas) y `steal` (nuevo holder, "from <anterior>"), y se
+encola un aviso `lost` para el holder anterior. El motivo va con las pruebas, en
+el log, en el aviso `lost`, en el mensaje de Orca y en el stderr de quien se lo
+lleva: `owner pid 123 is gone`, `owner pid 123 was reused: it started at '…', the
+lease was taken by one started at '…'`, o `not renewed for 950s (ttl 900s); owner
+pid 123 still alive, taken because nobody had a free slot`.
 
 ### Heartbeat (hook)
 
@@ -308,7 +323,7 @@ encola un aviso `lost` para el holder anterior.
 ## `lease-supabase`
 
 ```
-lease-supabase up [--wait] [--timeout 30m] [--ttl 15m] [--reset | --no-reset] [-x svc,…]
+lease-supabase up [--wait] [--timeout 30m] [--ttl 15m] [--reset | --no-reset | --purge] [-x svc,…]
 lease-supabase down [--stop | --purge]
 lease-supabase status
 lease-supabase env [--dotenv | --json]
@@ -361,13 +376,22 @@ chocan. `LEASE_SUPABASE_NETWORK=` vuelve al comportamiento normal.
 1. `lease acquire supabase` (o `wait`), con meta `{repo, worktree, branch, project_id, migrations_hash, slot}`.
 2. Busca stacks corriendo con project_id `*_lease<k>`, que son los del slot `k`, de cualquier repo. Si es el suyo y lo arrancó este worktree, lo **reutiliza**. Si no, hace `supabase stop --project-id <ese>`, que **conserva volúmenes**. Solo para stacks de *su* slot: lo comprueba por el sufijo `_lease<k>`.
 3. Si algún puerto del slot sigue ocupado (p. ej. un stack sin gestionar en los puertos por defecto, como `myapp` en 5432x), **no lo toca**: libera el lease y falla diciendo qué contenedor es.
-4. `supabase start` con el entorno del slot (`-x` para excluir servicios).
+4. `supabase start` con el entorno del slot (`-x` para excluir servicios). Antes, si el slot tiene un reset a medias (ver abajo) o se pidió `--purge`, borra los volúmenes de *su* project_id para empezar de cero. Si el arranque falla con `--reset`, borra los volúmenes y lo intenta una vez más (una BD medio migrada puede no pasar el health check de PostgREST, y entonces nunca se llegaría al reset).
 5. **Deriva de migraciones**: el meta del slot guarda, por project_id, el hash de `supabase/migrations/` y qué worktree migró esa BD.
    - volúmenes recién creados → nada que hacer (`start` aplica todo);
    - mismo hash → nada;
    - lo migró *este* worktree y ahora hay migraciones nuevas → aviso para `lease-supabase exec -- supabase migration up` (no resetea tu trabajo);
    - lo migró *otro* worktree/rama → `supabase db reset` (por defecto), o solo un aviso con `--no-reset`. `--reset` fuerza el reset.
 6. Guarda el nuevo estado en el meta del slot e imprime slot y puertos.
+
+**Resets a medias.** Un `db reset` cortado (te quitan el lease, matan al agente)
+deja la BD medio migrada, y el siguiente `supabase start` puede fallar antes de
+poder resetear. Por eso todo reset que pasa por `lease-supabase` (`up` o
+`exec -- supabase db reset`) se apunta antes en el meta del slot
+(`db.<project_id>.reset_started`) y se borra al acabar bien. Quien pille el slot
+y encuentre la marca recrea los volúmenes en su `up` (con `--no-reset`, solo
+avisa). Si `up` falla en el arranque o en el reset, dice cómo salir:
+`lease-supabase up --purge`, que borra los datos del slot sin soltarlo.
 
 `down` libera y deja el stack corriendo (el siguiente `up` del mismo worktree es
 instantáneo). `--stop` lo para conservando volúmenes y `--purge` además borra

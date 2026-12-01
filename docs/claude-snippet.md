@@ -43,6 +43,12 @@ SQLite at ~/.local/state/lease). Rules:
 - If you see **"lease: you LOST …"** (hook message or an Orca message) or any `lease`
   command exits **3**: stop using that resource immediately (its stack may now be
   someone else's) and run `lease-supabase up` again before touching Supabase.
+- If `lease-supabase up` fails starting the stack or resetting its DB (e.g. a
+  previous `db reset` was cut halfway), recover the slot with
+  `lease-supabase up --purge` (deletes that slot's data, keeps the slot).
+- If your leases show up as `dead` while you are alive (owner-process detection
+  failing), run with `LEASE_PID=0` as a stopgap and tell the user: in that mode only
+  the TTL protects your slot (anyone can take it after >15 min without tool calls).
 - Exit codes: 0 ok · 2 busy (every slot held; `--wait` to queue) · 3 LOST ·
   4 timeout. On 2, tell the user who holds it instead of fighting for it. The number
   of slots (`lease capacity`) is the user's decision: never change it yourself.

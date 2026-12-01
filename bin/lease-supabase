@@ -179,6 +179,25 @@ my_slot() { # prints slot if we hold the lease, else returns 3
   echo "${out#* }"
 }
 
+# Interrupted resets. A `db reset` cut halfway (the lease was lost, the agent
+# was killed) leaves the DB half migrated, and the next `supabase start` on it
+# can fail its health checks before any reset gets a chance to run. So every
+# reset run through lease-supabase is recorded in the slot meta first
+# (db.<project>.reset_started) and cleared when it succeeds: whoever takes the
+# slot next and still finds the mark recreates the volumes (`up` does it).
+reset_mark() { # <slot> <project> set|clear
+  local v=NULL
+  [ "$3" = set ] && v="json_object('at', strftime('%Y-%m-%dT%H:%M:%S','now','localtime'), 'worktree', $(sqlq "$ROOT"))"
+  "$LEASE" slot-meta "$RES" "$1" --set "$(sqlite3 :memory: \
+    "SELECT json_object('db', json_object($(sqlq "$2"), json_object('reset_started', $v)));")" >/dev/null
+}
+
+# purge_stack <project>: stop it and delete its volumes. Only ever called with
+# the project of the slot this process holds.
+purge_stack() {
+  ( cd /tmp && "$SB" stop --project-id "$1" --no-backup ) >/dev/null 2>&1
+}
+
 slot_meta_get() { "$LEASE" slot-meta "$RES" "$1" 2>/dev/null || echo '{}'; }
 json_get() { sqlite3 :memory: "SELECT json_extract($(sqlq "$1"), '\$.$2');" 2>/dev/null; }
 sqlq() { local s=${1//\'/\'\'}; printf "'%s'" "$s"; }
@@ -190,8 +209,10 @@ usage() {
 lease-supabase — local Supabase stacks in leased slots (one stack per slot)
 
 usage:
-  lease-supabase up [--wait] [--timeout 30m] [--ttl 15m] [--reset | --no-reset]
-                    [-x svc,svc]        acquire a slot, (re)start this worktree's stack in it
+  lease-supabase up [--wait] [--timeout 30m] [--ttl 15m] [--reset | --no-reset | --purge]
+                    [-x svc,svc]        acquire a slot, (re)start this worktree's stack in it.
+                                        --reset: db reset (recreates the volumes if the stack
+                                        does not even start); --purge: recreate the volumes first
   lease-supabase down [--stop|--purge]  release the slot (stack keeps running unless --stop;
                                         --purge also deletes its volumes)
   lease-supabase status                 slots, who holds them, what runs where
@@ -215,10 +236,11 @@ EOF
 }
 
 cmd_up() {
-  local wait=0 timeout=30m ttl='' reset=auto exclude=''
+  local wait=0 timeout=30m ttl='' reset=auto exclude='' purge=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --wait) wait=1; shift;;
+      --purge) purge=1; shift;;
       --timeout) timeout=${2-}; shift 2;;
       --ttl) ttl=${2-}; shift 2;;
       --reset) reset=always; shift;;
@@ -249,6 +271,13 @@ cmd_up() {
   say "holding $RES slot $slot → project_id $pid"
 
   fail() { say "$*"; say "releasing $RES slot $slot"; "$LEASE" release "$RES" >/dev/null 2>&1; exit "$EX_ERR"; }
+  # failures of the stack itself: say how to get out of a broken slot
+  fail_stack() {
+    say "$*"
+    say "  if this slot's DB is broken (e.g. an interrupted db reset), recreate it:"
+    say "    lease-supabase up --purge     (deletes slot $slot's data for $pid, keeps the slot while it does)"
+    fail "giving up"
+  }
 
   # 1. What runs on this slot right now?
   local proj wd mine_running=0
@@ -278,7 +307,25 @@ cmd_up() {
 hint: stop it yourself if it is yours, or shift slots with LEASE_SUPABASE_SLOT_OFFSET=1"
   fi
 
-  # 3. Start (or reuse) our stack.
+  # 3. Start (or reuse) our stack. A reset that never finished, or --purge:
+  #    the volumes go first (a half-migrated DB may not even start).
+  local interrupted
+  interrupted=$(json_get "$(slot_meta_get "$slot")" "db.\"$pid\".reset_started")
+  if [ -n "$interrupted" ] && [ "$purge" = 0 ]; then
+    if [ "$reset" = never ]; then
+      say "WARNING: a db reset of $pid never finished ($interrupted); its DB may be half migrated."
+      say "  recreate it: lease-supabase up --purge"
+    else
+      say "a db reset of $pid never finished ($interrupted): its DB may be half migrated → recreating its volumes"
+      purge=1
+    fi
+  fi
+  if [ "$purge" = 1 ]; then
+    say "deleting the volumes of $pid (slot $slot)"
+    purge_stack "$pid"
+    mine_running=0
+    reset_mark "$slot" "$pid" clear
+  fi
   local fresh=0
   docker volume inspect "supabase_db_$pid" >/dev/null 2>&1 || fresh=1
   [ "$fresh" = 1 ] && JWT_MODE_OVERRIDE=lease
@@ -298,7 +345,18 @@ hint: stop it yourself if it is yours, or shift slots with LEASE_SUPABASE_SLOT_O
     local sargs=(start)
     [ -n "$exclude" ] && sargs+=(-x "$exclude")
     say "starting $pid (slot $slot)$( [ $fresh = 1 ] && echo ', fresh volumes') …"
-    sb "$slot" "${sargs[@]}" >&2 || fail "supabase start failed"
+    if ! sb "$slot" "${sargs[@]}" >&2; then
+      # --reset asked for a clean DB anyway: one that does not start is recreated
+      [ "$reset" = always ] && [ "$fresh" = 0 ] || fail_stack "supabase start failed"
+      say "supabase start failed; --reset → deleting the volumes of $pid and starting again"
+      purge_stack "$pid"
+      fresh=1 JWT_MODE_OVERRIDE=lease
+      jwt=$(jwt_mode "$slot")
+      "$LEASE" slot-meta "$RES" "$slot" --set "$(sqlite3 :memory: \
+        "SELECT json_object('db', json_object($(sqlq "$pid"), json_object('jwt', $(sqlq "$jwt"))));")" >/dev/null
+      sb "$slot" "${sargs[@]}" >&2 ||
+        fail "supabase start failed even on fresh volumes (see its output above)"
+    fi
   fi
 
   # 4. Migrations drift. Volumes belong to <project>_lease<k>, so the DB in
@@ -328,7 +386,9 @@ hint: stop it yourself if it is yours, or shift slots with LEASE_SUPABASE_SLOT_O
     do_reset=1
   fi
   if [ "$do_reset" = 1 ]; then
-    sb "$slot" db reset >&2 || fail "supabase db reset failed"
+    reset_mark "$slot" "$pid" set
+    sb "$slot" db reset >&2 || fail_stack "supabase db reset failed"
+    reset_mark "$slot" "$pid" clear
   fi
 
   # 5. Record what now lives in the slot.
@@ -451,10 +511,33 @@ cmd_exec() {
     # a network: give it the network explicitly. Only there: other commands
     # reject --network-id (e.g. gen types).
     [ -n "$NETWORK" ] && is_local_test_db "$@" && set -- "$@" --network-id "$NETWORK"
+    local resetting=0
+    is_local_db_reset "$@" && resetting=1
     set -- "$SB" "$@"
+    if [ "$resetting" = 1 ]; then
+      # not exec'd: the interrupted-reset mark is cleared only if it succeeds
+      local slot pid; slot=$(my_slot) || die "you hold no $RES lease" "$EX_LOST"
+      pid=$(slot_project "$slot")
+      reset_mark "$slot" "$pid" set || die "could not record the reset in slot $slot (lease LOST?)" "$EX_LOST"
+      [ "$hold" = 1 ] && set -- "$LEASE" hold "$RES" -- "$@"
+      env "${envs[@]}" "$@"; local rc=$?
+      if [ $rc -eq 0 ]; then reset_mark "$slot" "$pid" clear
+      else say "db reset did not finish: slot $slot stays marked, and the next lease-supabase up recreates its volumes"; fi
+      exit $rc
+    fi
   fi
   [ "$hold" = 1 ] && set -- "$LEASE" hold "$RES" -- "$@"
   exec env "${envs[@]}" "$@"
+}
+
+is_local_db_reset() { # <supabase args...>
+  local a prev='' found=0
+  for a in "$@"; do
+    case "$a" in --db-url|--db-url=*|--linked) return 1;; esac
+    [ "$prev" = db ] && [ "$a" = reset ] && found=1
+    prev=$a
+  done
+  [ "$found" = 1 ]
 }
 
 is_local_test_db() { # <supabase args...>

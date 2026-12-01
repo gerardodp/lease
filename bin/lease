@@ -62,7 +62,11 @@ sql() {
 }
 
 # Process start time; used together with the PID to defeat PID reuse.
-proc_start() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//;s/ *$//'; }
+# `ps -o lstart` pads one-digit days ("Tue Dec  1 00:33:42 2026"), so runs of
+# spaces are squeezed here and in dead_tokens: both sides must be written the
+# same way, or every lease taken on days 1-9 looks like a reused PID. C locale:
+# the text must not depend on the caller's LANG.
+proc_start() { LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' \t' ' ' | sed 's/^ //;s/ $//'; }
 
 # Find the long-lived "owner" process for leases taken from this process.
 #   1. LEASE_PID (0 disables PID liveness: TTL only)
@@ -190,34 +194,46 @@ COMMIT;
 SQL
 }
 
-# Tokens of leases whose owner process is gone (PID dead or reused), as a SQL
-# list literal: ('t1','t2') — or ('') when none. Optional resource filter.
-dead_tokens() {
-  local where='' rows tok pid st alive list=''
+# Leases whose owner process is gone (PID dead or reused). Sets, without a
+# subshell (optional resource filter):
+#   DEAD_LIST  SQL list literal of their tokens: ('t1','t2') — or ('') when none
+#   DEAD_WHY   SQL rows "SELECT token, detail" saying why each one is dead
+dead_scan() {
+  local where='' rows tok pid st alive cur why
+  DEAD_LIST='' DEAD_WHY=''
   [ -n "${1-}" ] && where="WHERE resource=$(sq "$1")"
   rows=$(sql <<<"SELECT token, pid, IFNULL(pid_start,'') FROM leases $where;") || return 1
-  [ -z "$rows" ] && { echo "('')"; return; }
-  local pids
-  pids=$(printf '%s\n' "$rows" | awk -F'\t' '$2>0{print $2}' | sort -u | paste -sd, -)
-  # pid<TAB>lstart for every live owner pid, in one ps call
-  if [ -n "$pids" ]; then
-    alive=$(ps -o pid=,lstart= -p "$pids" 2>/dev/null | awk '{p=$1; $1=""; sub(/^ +/,""); print p "\t" $0}')
-  else
+  if [ -n "$rows" ]; then
+    local pids
+    pids=$(printf '%s\n' "$rows" | awk -F'\t' '$2>0{print $2}' | sort -u | paste -sd, -)
+    # pid<TAB>lstart (spaces squeezed, as proc_start) for every live owner pid, in one ps call
     alive=''
-  fi
-  while IFS=$'\t' read -r tok pid st; do
-    [ -z "$tok" ] && continue
-    { [ -z "$pid" ] || [ "$pid" = 0 ]; } && continue
-    local cur
-    cur=$(printf '%s\n' "$alive" | awk -F'\t' -v p="$pid" '$1==p{print $2; exit}')
-    if [ -z "$cur" ] || { [ -n "$st" ] && [ "$cur" != "$st" ]; }; then
-      list="$list,$(sq "$tok")"
-    fi
-  done <<EOF
+    [ -n "$pids" ] && alive=$(LC_ALL=C ps -o pid=,lstart= -p "$pids" 2>/dev/null |
+      awk '{p=$1; $1=""; sub(/^ +/,""); sub(/ +$/,""); print p "\t" $0}')
+    while IFS=$'\t' read -r tok pid st; do
+      [ -z "$tok" ] && continue
+      { [ -z "$pid" ] || [ "$pid" = 0 ]; } && continue
+      cur=$(printf '%s\n' "$alive" | awk -F'\t' -v p="$pid" '$1==p{print $2; exit}')
+      # squeeze the stored value too: rows written before the fix kept the padding
+      st=$(printf '%s' "$st" | tr -s ' \t' ' ' | sed 's/^ //;s/ $//')
+      why=''
+      if [ -z "$cur" ]; then why="owner pid $pid is gone"
+      elif [ -n "$st" ] && [ "$cur" != "$st" ]; then
+        why="owner pid $pid was reused: it started at '$cur', the lease was taken by one started at '$st'"
+      fi
+      [ -n "$why" ] || continue
+      DEAD_LIST="$DEAD_LIST,$(sq "$tok")"
+      DEAD_WHY="$DEAD_WHY UNION ALL SELECT $(sq "$tok"), $(sq "$why")"
+    done <<EOF
 $rows
 EOF
-  if [ -z "$list" ]; then echo "('')"; else echo "(${list#,})"; fi
+  fi
+  if [ -z "$DEAD_LIST" ]; then DEAD_LIST="('')"; else DEAD_LIST="(${DEAD_LIST#,})"; fi
+  DEAD_WHY="SELECT NULL AS token, NULL AS detail WHERE 0$DEAD_WHY"
 }
+
+# Same as dead_scan, printing DEAD_LIST.
+dead_tokens() { dead_scan "$@" || return 1; echo "$DEAD_LIST"; }
 
 valid_res() {
   case "${1-}" in
@@ -282,16 +298,21 @@ cmd_whoami() {
 do_acquire() {
   local res=$1 ttl=$2 meta=$3 t dead out
   t=$(now)
-  dead=$(dead_tokens "$res") || die "database error"
+  dead_scan "$res" || die "database error"
+  dead=$DEAD_LIST
   out=$(sql <<SQL
 BEGIN IMMEDIATE;
 INSERT OR IGNORE INTO resources(name, capacity) VALUES ($(sq "$res"), 1);
 INSERT INTO holders(holder, label, seen_at) VALUES ($(sq "$HOLDER"), $(sq "$LABEL"), $t)
   ON CONFLICT(holder) DO UPDATE SET label = excluded.label, seen_at = excluded.seen_at;
--- Leases whose owner process is gone are always reaped.
+-- Leases whose owner process is gone are always reaped. detail says why, with
+-- the evidence (pid, start times compared), for the log and the LOST notice.
 CREATE TEMP TABLE reaped AS
   SELECT resource, slot, holder, label, pid, token,
-         CASE WHEN expires_at < $t THEN 'ttl' ELSE 'pid' END AS why
+         CASE WHEN expires_at < $t THEN 'ttl' ELSE 'pid' END AS why,
+         (SELECT d.detail FROM ($DEAD_WHY) d WHERE d.token = leases.token)
+           || CASE WHEN expires_at < $t THEN ', and not renewed for ' || ($t - renewed_at) || 's (ttl ' || ttl || 's)'
+                   ELSE '' END AS detail
   FROM leases
   WHERE resource = $(sq "$res") AND holder <> $(sq "$HOLDER")
     AND token IN $dead;
@@ -299,7 +320,10 @@ CREATE TEMP TABLE reaped AS
 -- when the caller has no lease and there is no free slot. Then only one,
 -- the least recently renewed. With nobody waiting, expiry costs nothing.
 INSERT INTO reaped
-  SELECT resource, slot, holder, label, pid, token, 'ttl'
+  SELECT resource, slot, holder, label, pid, token, 'ttl',
+         'not renewed for ' || ($t - renewed_at) || 's (ttl ' || ttl || 's); owner pid '
+           || IFNULL(pid, 0) || CASE WHEN IFNULL(pid, 0) = 0 THEN ' (not checked)' ELSE ' still alive' END
+           || ', taken because nobody had a free slot'
   FROM leases
   WHERE resource = $(sq "$res") AND holder <> $(sq "$HOLDER")
     AND expires_at < $t
@@ -335,10 +359,10 @@ INSERT INTO leases(resource, slot, holder, label, token, pid, pid_start, ttl,
   WHERE (SELECT mine FROM st) = 0;
 -- bookkeeping for reaped leases
 INSERT INTO log(ts, resource, slot, holder, action, detail)
-  SELECT $t, resource, slot, holder, 'expire', 'reaped (' || why || ') by ' || $(sq "$LABEL") FROM reaped;
+  SELECT $t, resource, slot, holder, 'expire', 'reaped (' || why || ': ' || detail || ') by ' || $(sq "$LABEL") FROM reaped;
 INSERT INTO lost(holder, pid, resource, slot, ts, detail)
   SELECT holder, pid, resource, slot, $t,
-         'lease expired (' || why || ') and was reaped by ' || $(sq "$LABEL") FROM reaped;
+         'lease taken by ' || $(sq "$LABEL") || ' because ' || detail FROM reaped;
 INSERT INTO log(ts, resource, slot, holder, action, detail)
   SELECT $t, l.resource, l.slot, l.holder,
          CASE WHEN st.mine THEN 'renew'
@@ -353,15 +377,20 @@ SELECT CASE WHEN st.mine THEN 'renewed' ELSE 'ok' END, token, slot, expires_at
   FROM leases CROSS JOIN st WHERE resource = $(sq "$res") AND holder = $(sq "$HOLDER");
 SELECT 'busy', '', '', '' WHERE NOT EXISTS (
   SELECT 1 FROM leases WHERE resource = $(sq "$res") AND holder = $(sq "$HOLDER"));
-SELECT 'reaped', holder, slot, why FROM reaped;
+SELECT 'reaped', holder, slot, why, detail FROM reaped;
 COMMIT;
 SQL
 ) || die "database error during acquire"
   IFS=$'\t' read -r ACQ_STATUS ACQ_TOKEN ACQ_SLOT ACQ_EXPIRES <<EOF
 $out
 EOF
-  local reaped; reaped=$(printf '%s\n' "$out" | awk -F'\t' '$1=="reaped"{print $2 "\t" $3 "\t" $4}')
-  [ -n "$reaped" ] && notify_reaped "$res" "$reaped"
+  local reaped; reaped=$(printf '%s\n' "$out" | awk -F'\t' '$1=="reaped"{print $2 "\t" $3 "\t" $4 "\t" $5}')
+  if [ -n "$reaped" ]; then
+    printf '%s\n' "$reaped" | while IFS=$'\t' read -r h k _ d; do
+      echo "lease: took $res slot $k from $h because $d" >&2
+    done
+    notify_reaped "$res" "$reaped"
+  fi
   ACQ_BUSY='' ACQ_CAP=''
   if [ "$ACQ_STATUS" = busy ]; then
     ACQ_CAP=$(sql <<SQL
@@ -392,7 +421,7 @@ busy_report() {
 # alive) right away instead of on their next tool call. Best effort, in the
 # background: an Orca message to the holder's terminal (holder orca:<tab>:<pane>).
 # LEASE_NOTIFY=0 disables it; LEASE_ORCA_BIN overrides the Orca CLI path.
-notify_reaped() { # <res> <lines "holder\tslot\twhy">
+notify_reaped() { # <res> <lines "holder\tslot\twhy\tdetail">
   [ "${LEASE_NOTIFY:-1}" = 0 ] && return 0
   local orca=${LEASE_ORCA_BIN:-/Applications/Orca.app/Contents/Resources/bin/orca}
   [ -x "$orca" ] || return 0
@@ -400,7 +429,7 @@ notify_reaped() { # <res> <lines "holder\tslot\twhy">
   (
     trap '' HUP
     terms=$(perl -e 'alarm shift; exec @ARGV' 10 "$orca" terminal list --json 2>/dev/null) || exit 0
-    printf '%s\n' "$lines" | while IFS=$'\t' read -r holder slot why; do
+    printf '%s\n' "$lines" | while IFS=$'\t' read -r holder slot why detail; do
       # a dead agent (why=pid) cannot read it
       [ "$why" = ttl ] || continue
       case "$holder" in orca:*:*) ;; *) continue;; esac
@@ -410,7 +439,7 @@ notify_reaped() { # <res> <lines "holder\tslot\twhy">
       [ -n "$handle" ] || continue
       perl -e 'alarm shift; exec @ARGV' 10 "$orca" orchestration send --to "$handle" --type status \
         --subject "lease: you LOST $res slot $slot" \
-        --body "Your lease on $res slot $slot expired (not renewed for longer than its TTL) and was taken by $by. Anything you were running against it may now be talking to someone else's stack: stop using it, and acquire it again before touching it (lease-supabase up for Supabase)." \
+        --body "Your lease on $res slot $slot was taken by $by because $detail. Anything you were running against it may now be talking to someone else's stack: stop using it, and acquire it again before touching it (lease-supabase up for Supabase)." \
         >/dev/null 2>&1
     done
   ) </dev/null >/dev/null 2>&1 &

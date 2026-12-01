@@ -138,6 +138,45 @@ test_pid_reuse_guard() {
   kill $p
 }
 
+test_single_digit_day() {
+  # ps -o lstart pads days 1-9 with two spaces ("Tue Dec  1 ..."). Stored and
+  # live start times must compare equal, or every owner looks dead.
+  mkdir -p "$TMP/ps-bin"
+  cat > "$TMP/ps-bin/ps" <<'STUB'
+#!/bin/bash
+case "$*" in
+  *lstart*) /bin/ps "$@" | sed -E 's/[A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]+ /Tue Dec  1 /';;
+  *) exec /bin/ps "$@";;
+esac
+STUB
+  chmod +x "$TMP/ps-bin/ps"
+  sleep 300 & local p=$!
+  PATH="$TMP/ps-bin:$PATH" LEASE_PID=$p as A acquire db --ttl 1h >/dev/null
+  case "$(q "SELECT pid_start FROM leases")" in *'  '*|'') bad "stored start time not normalised";; esac
+  has "$(PATH="$TMP/ps-bin:$PATH" as B ls)" "held" "owner alive on day 1"
+  eq "$(PATH="$TMP/ps-bin:$PATH" rc as B acquire db)" 2 "not stealable on day 1"
+  # rows written before the fix kept the double space: still alive
+  q "UPDATE leases SET pid_start = replace(pid_start, 'Dec 1', 'Dec  1')"
+  eq "$(PATH="$TMP/ps-bin:$PATH" rc as B acquire db)" 2 "legacy padded row still alive"
+  kill $p
+}
+
+test_steal_says_why() {
+  sleep 300 & local p=$!
+  LEASE_PID=$p as A acquire db --ttl 1h >/dev/null
+  q "UPDATE leases SET pid_start='Thu Jan 1 00:00:00 1970'"
+  local err; err=$(as B acquire db 2>&1 >/dev/null)
+  has "$err" "took db slot 0 from A because owner pid $p was reused"
+  has "$err" "'Thu Jan 1 00:00:00 1970'"
+  has "$(as B log db)" "owner pid $p was reused"
+  has "$(q "SELECT detail FROM lost")" "lease taken by B because owner pid $p was reused"
+  as B release db >/dev/null; kill $p; wait $p 2>/dev/null
+  # expired with the owner alive: says so
+  LEASE_PID=$$ as A acquire db --ttl 1s >/dev/null; sleep 2
+  err=$(as B acquire db 2>&1 >/dev/null)
+  has "$err" "not renewed for"; has "$err" "owner pid $$ still alive"
+}
+
 test_same_holder_reacquire_after_death() {
   # A restarted agent in the same pane (same holder) re-acquires its lease:
   # same token, owner pid updated.
@@ -523,8 +562,12 @@ STUB
 #!/bin/bash
 echo "supabase $* | pid=${SUPABASE_PROJECT_ID-} api=${SUPABASE_API_PORT-} db=${SUPABASE_DB_PORT-} net=${SUPABASE_NETWORK_ID-} cwd=$PWD jwt=${SUPABASE_AUTH_JWT_SECRET-} url=${SUPABASE_URL-}" >> "$FAKE/calls"
 case "$1" in
-  start)  printf '%s\t%s\n' "$SUPABASE_PROJECT_ID" "$PWD" >> "$FAKE/running"; touch "$FAKE/vol_supabase_db_$SUPABASE_PROJECT_ID";;
-  stop)   grep -v "^$3	" "$FAKE/running" > "$FAKE/r.tmp"; mv "$FAKE/r.tmp" "$FAKE/running";;
+  start)  # $FAKE/broken: a half-migrated DB that fails the health checks
+          [ -f "$FAKE/broken" ] && [ -f "$FAKE/vol_supabase_db_$SUPABASE_PROJECT_ID" ] && exit 1
+          printf '%s\t%s\n' "$SUPABASE_PROJECT_ID" "$PWD" >> "$FAKE/running"; touch "$FAKE/vol_supabase_db_$SUPABASE_PROJECT_ID";;
+  db)     [ "$2" = reset ] && [ -f "$FAKE/fail_reset" ] && exit 1;;
+  stop)   grep -v "^$3	" "$FAKE/running" > "$FAKE/r.tmp"; mv "$FAKE/r.tmp" "$FAKE/running"
+          case "$*" in *--no-backup*) rm -f "$FAKE/vol_supabase_db_$3";; esac;;
   status) echo "API_URL=\"http://127.0.0.1:$SUPABASE_API_PORT\""; echo 'ANON_KEY="k e y"'
           echo "GRAPHQL_URL=\"http://127.0.0.1:$SUPABASE_API_PORT/graphql/v1\""
           echo "JWT_SECRET=\"${SUPABASE_AUTH_JWT_SECRET:-demo-secret}\"";;
@@ -650,6 +693,47 @@ test_sb_migration_drift() {
   : > "$FAKE/calls"
   out=$(sbx up 2>&1); has "$out" "supabase migration up"
   grep -q 'db reset' "$FAKE/calls" && bad "own new migration must not trigger reset"
+}
+
+test_sb_interrupted_reset() {
+  sb_setup interrupted
+  sbx up >/dev/null 2>&1
+  # a reset cut halfway (here: it fails) leaves the slot marked
+  touch "$FAKE/fail_reset"
+  eq "$(rc sbx exec -- supabase db reset)" 1 "failed reset rc"
+  has "$(as A slot-meta supabase 0)" "reset_started" "mark left"
+  rm "$FAKE/fail_reset"; sbx down >/dev/null
+  # the next one to take the slot recreates the volumes before starting
+  touch "$FAKE/broken"; : > "$FAKE/calls"
+  local out; out=$(H=B sbx up 2>&1); eq $? 0 "up after interrupted reset"
+  has "$out" "never finished"
+  grep -q 'supabase stop --project-id toy_lease0 --no-backup' "$FAKE/calls" || bad "volumes not purged"
+  case "$(as A slot-meta supabase 0)" in *reset_started*) bad "mark not cleared";; esac
+  H=B sbx down >/dev/null; rm "$FAKE/broken"
+  # a successful reset through exec leaves no mark
+  sbx up >/dev/null 2>&1; sbx exec -- supabase db reset >/dev/null 2>&1
+  case "$(as A slot-meta supabase 0)" in *reset_started*) bad "mark after successful reset";; esac
+}
+
+test_sb_broken_slot_recovery() {
+  sb_setup broken
+  sbx up >/dev/null 2>&1; sbx down --stop >/dev/null
+  touch "$FAKE/broken"
+  # plain up fails, says how to recover, releases the slot
+  local out; out=$(sbx up 2>&1); eq $? 1 "plain up fails"
+  has "$out" "lease-supabase up --purge"
+  eq "$(rc as A token supabase)" 3 "slot released"
+  # --reset falls back to fresh volumes when the stack does not start
+  : > "$FAKE/calls"
+  out=$(sbx up --reset 2>&1); eq $? 0 "--reset recovers"
+  has "$out" "deleting the volumes"
+  grep -q 'no-backup' "$FAKE/calls" || bad "not purged"
+  sbx down --stop >/dev/null
+  # --purge recreates them up front
+  : > "$FAKE/calls"
+  out=$(sbx up --purge 2>&1); eq $? 0 "--purge"
+  grep -q 'supabase stop --project-id toy_lease0 --no-backup' "$FAKE/calls" || bad "--purge did not purge"
+  grep -q 'supabase db reset' "$FAKE/calls" && bad "fresh volumes need no reset"
 }
 
 test_sb_env_exec_down() {
